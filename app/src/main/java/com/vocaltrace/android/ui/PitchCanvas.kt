@@ -90,12 +90,15 @@ fun PitchChartCanvas(
     compactMode: Boolean = false,
     micActive: Boolean,
     liveMode: Boolean = false,
+    liveDualMode: Boolean = false,
     livePaused: Boolean = false,
     liveTrack: LivePitchTrack? = null,
+    liveRefTrack: LivePitchTrack? = null,
     liveSecondsProvider: () -> Double = { 0.0 },
     scaleGuide: ScaleGuide = ScaleGuide.Off,
     scaleRoot: Int = 0,
     liveUserMidiProvider: () -> Float,
+    liveRefMidiProvider: () -> Float = { Float.NaN },
     traceVersionProvider: () -> Int = { 0 },
     loopStart: Double?,
     loopEnd: Double?,
@@ -263,12 +266,40 @@ fun PitchChartCanvas(
     val userStroke = remember(density) {
         Stroke(width = with(density) { 2.6.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
     }
+    val loopbackHaloStroke = remember(density) {
+        Stroke(width = with(density) { 7.5.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val loopbackCoreStroke = remember(density) {
+        Stroke(width = with(density) { 2.4.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val diamondStroke = remember(density) {
+        Stroke(width = with(density) { 1.8.dp.toPx() })
+    }
+    val micRingStroke = remember(density) {
+        Stroke(width = with(density) { 1.5.dp.toPx() })
+    }
+    val dualLegendLoopPaint = remember(density) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = VtColors.Gold.toArgb()
+            textSize = with(density) { 10.dp.toPx() }
+            typeface = Typeface.DEFAULT_BOLD
+        }
+    }
+    val dualLegendMicPaint = remember(density) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = VtColors.Mint.toArgb()
+            textSize = with(density) { 10.dp.toPx() }
+            typeface = Typeface.DEFAULT_BOLD
+        }
+    }
     val refDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(7f, 4f), 0f) }
     val loopDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
     val liveGuideDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
     val tracePath = remember { Path() }
     val userPath = remember { Path() }
+    val refPath = remember { Path() }
     val triPath = remember { Path() }
+    val diamondPath = remember { Path() }
     val traceColors = remember { arrayOf(VtColors.TraceLow, VtColors.TraceMid, VtColors.TraceHigh) }
     val userColors = remember { arrayOf(VtColors.Mint, VtColors.Coral, VtColors.Sky) }
     val liveCurveColors = remember { arrayOf(VtColors.Mint, VtColors.Gold, VtColors.Coral) }
@@ -323,7 +354,9 @@ fun PitchChartCanvas(
     val currentLiveSecondsProvider by rememberUpdatedState(liveSecondsProvider)
     val currentLiveMode by rememberUpdatedState(liveMode)
     val currentLivePaused by rememberUpdatedState(livePaused)
+    val currentLiveDualMode by rememberUpdatedState(liveDualMode)
     val currentLiveTrack by rememberUpdatedState(liveTrack)
+    val currentLiveRefTrack by rememberUpdatedState(liveRefTrack)
     val currentSpan by rememberUpdatedState(span)
     val currentMap by rememberUpdatedState(map)
     val currentChords by rememberUpdatedState(chords)
@@ -340,9 +373,22 @@ fun PitchChartCanvas(
                         if (plotW <= 1f || offset.x !in plotLeft..plotRight) return@detectTapGestures
                         if (currentLiveMode) {
                             val ltTrack = currentLiveTrack
-                            if (currentLivePaused && ltTrack != null && ltTrack.duration > 0.1) {
+                            val rfTrack = if (currentLiveDualMode) currentLiveRefTrack else null
+                            val minO = when {
+                                ltTrack != null && rfTrack != null -> min(ltTrack.originSeconds, rfTrack.originSeconds)
+                                ltTrack != null -> ltTrack.originSeconds
+                                rfTrack != null -> rfTrack.originSeconds
+                                else -> 0.0
+                            }
+                            val maxD = when {
+                                ltTrack != null && rfTrack != null -> max(ltTrack.duration, rfTrack.duration)
+                                ltTrack != null -> ltTrack.duration
+                                rfTrack != null -> rfTrack.duration
+                                else -> 0.0
+                            }
+                            if (currentLivePaused && maxD > 0.1) {
                                 val lt = currentLiveSecondsProvider() - s * 0.82
-                                val t = (lt + ((offset.x - plotLeft) / plotW) * s).coerceIn(ltTrack.originSeconds, ltTrack.duration)
+                                val t = (lt + ((offset.x - plotLeft) / plotW) * s).coerceIn(minO, maxD)
                                 onLiveSeek(t)
                             }
                             return@detectTapGestures
@@ -398,6 +444,7 @@ fun PitchChartCanvas(
         // Read animated states strictly inside DrawScope -> zero Compose recomposition at 120 Hz!
         val seconds = if (liveMode) liveSecondsProvider() else secondsProvider()
         val liveUserMidi = liveUserMidiProvider()
+        val liveRefMidi = if (liveMode && liveDualMode) liveRefMidiProvider() else Float.NaN
         @Suppress("UNUSED_VARIABLE")
         val traceVer = traceVersionProvider()
         val leftTime = if (liveMode) (seconds - span * 0.82)
@@ -433,8 +480,18 @@ fun PitchChartCanvas(
         val plotW = (plotRight - plotLeft).coerceAtLeast(1f)
         val plotH = (plotBottom - plotTop).coerceAtLeast(1f)
 
-        var low = if (liveMode && liveTrack != null) liveTrack.low else (map?.low ?: 50) + transpose
-        var high = if (liveMode && liveTrack != null) liveTrack.high else (map?.high ?: 72) + transpose
+        var low = when {
+            liveMode && liveDualMode && liveTrack != null && liveRefTrack != null -> min(liveTrack.low, liveRefTrack.low)
+            liveMode && liveTrack != null -> liveTrack.low
+            liveMode && liveDualMode && liveRefTrack != null -> liveRefTrack.low
+            else -> (map?.low ?: 50) + transpose
+        }
+        var high = when {
+            liveMode && liveDualMode && liveTrack != null && liveRefTrack != null -> max(liveTrack.high, liveRefTrack.high)
+            liveMode && liveTrack != null -> liveTrack.high
+            liveMode && liveDualMode && liveRefTrack != null -> liveRefTrack.high
+            else -> (map?.high ?: 72) + transpose
+        }
         if (high <= low) { low = 48; high = 72 }
         val spacing = plotH / (high - low)
         val invSpan = (plotW / span).toFloat()
@@ -443,11 +500,23 @@ fun PitchChartCanvas(
         fun xAt(t: Double): Float = plotLeft + ((t - leftTime) * invSpan).toFloat()
 
         val rawRef = if (liveMode) Float.NaN else (map?.at(seconds) ?: Float.NaN)
-        val refPitch = if (rawRef.isNaN()) Float.NaN else rawRef + transpose
+        val refPitch = if (liveMode && liveDualMode) liveRefMidi else (if (rawRef.isNaN()) Float.NaN else rawRef + transpose)
         val refMidiRound = if (refPitch.isNaN()) -1 else refPitch.roundToInt()
         val liveEval = if (liveMode && !liveUserMidi.isNaN()) scaleGuide.evaluatePitch(liveUserMidi, scaleRoot) else null
         val userMidiRound = if (liveUserMidi.isNaN()) -1 else (liveEval?.nearestMidi ?: liveUserMidi.roundToInt())
-        val liveAccColor = if (liveEval == null) VtColors.Mint else {
+        val liveAccColor = if (liveMode && liveDualMode) {
+            if (liveUserMidi.isNaN()) VtColors.Mint
+            else if (!liveRefMidi.isNaN()) {
+                if (abs((liveUserMidi - liveRefMidi) * 100.0) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
+            } else if (liveEval != null) {
+                val ac = abs(liveEval.cents)
+                when {
+                    !liveEval.inScale || ac > 40.0 -> VtColors.Coral
+                    ac <= 25.0 -> VtColors.Mint
+                    else -> VtColors.Sky
+                }
+            } else VtColors.Sky
+        } else if (liveEval == null) VtColors.Mint else {
             val ac = abs(liveEval.cents)
             when {
                 !liveEval.inScale || ac > 40.0 -> VtColors.Coral
@@ -493,13 +562,15 @@ fun PitchChartCanvas(
                         val kw = if (nat) whiteKeyW else blackKeyW
                         val kc = when {
                             m == userMidiRound && micActive -> if (liveMode) liveAccColor else VtColors.Mint
-                            !liveMode && m == refMidiRound -> VtColors.Gold
+                            (!liveMode || liveDualMode) && m == refMidiRound -> VtColors.Gold
                             nat -> VtColors.WhiteKey
                             else -> VtColors.BlackKey
                         }
                         drawRect(kc, Offset(keyX, topY), Size(kw, kh))
                         drawRect(VtColors.KeyBorder, Offset(keyX, topY), Size(kw, kh), style = Stroke(width = 0.8f))
-                        if (inScale && m != userMidiRound && (liveMode || m != refMidiRound)) {
+                        if (liveDualMode && m == userMidiRound && m == refMidiRound && micActive) {
+                            drawRect(VtColors.Gold, Offset(keyX, topY), Size(accentStripW + 1.dp.toPx(), kh))
+                        } else if (inScale && m != userMidiRound && ((liveMode && !liveDualMode) || m != refMidiRound)) {
                             drawRect(if (isTonic) VtColors.Gold else VtColors.Mint, Offset(keyX, topY), Size(accentStripW, kh))
                         }
                     }
@@ -550,12 +621,15 @@ fun PitchChartCanvas(
                         val kw = if (nat) whiteKeyW else blackKeyW
                         val kc = when {
                             m == userMidiRound && micActive -> if (liveMode) liveAccColor else VtColors.Mint
-                            !liveMode && m == refMidiRound -> VtColors.Gold
+                            (!liveMode || liveDualMode) && m == refMidiRound -> VtColors.Gold
                             nat -> VtColors.WhiteKey
                             else -> VtColors.BlackKey
                         }
                         drawRect(kc, Offset(keyX, topY), Size(kw, kh))
                         drawRect(VtColors.KeyBorder, Offset(keyX, topY), Size(kw, kh), style = Stroke(width = 0.8f))
+                        if (liveDualMode && m == userMidiRound && m == refMidiRound && micActive) {
+                            drawRect(VtColors.Gold, Offset(keyX, topY), Size(accentStripW + 1.dp.toPx(), kh))
+                        }
                     }
                 }
 
@@ -589,8 +663,117 @@ fun PitchChartCanvas(
         }
 
         if (liveMode) {
+            fun drawGoldDiamond(cx: Float, cy: Float, r: Float) {
+                diamondPath.reset()
+                diamondPath.moveTo(cx, cy - r)
+                diamondPath.lineTo(cx + r, cy)
+                diamondPath.lineTo(cx, cy + r)
+                diamondPath.lineTo(cx - r, cy)
+                diamondPath.close()
+                drawPath(diamondPath, Color(0x5EFFCA7A))
+                drawPath(diamondPath, VtColors.Gold, style = diamondStroke)
+            }
+
             clipRect(plotLeft, plotTop, plotRight, plotBottom) {
-                if (liveTrack != null && liveTrack.count > 0) {
+                if (liveDualMode) {
+                    // 1. Bottom layer: Loopback reference pitch (wide translucent amber ribbon + gold core)
+                    if (liveRefTrack != null && liveRefTrack.count > 0) {
+                        val winStart = max(liveRefTrack.originSeconds, leftTime)
+                        val winEnd = min(liveRefTrack.duration, leftTime + span)
+                        val first = max(0, liveRefTrack.indexOf(winStart) - 1)
+                        val end = min(liveRefTrack.count, liveRefTrack.indexOf(winEnd) + 2)
+                        val arr = liveRefTrack.pitches
+                        val origin = liveRefTrack.originSeconds
+                        refPath.reset()
+                        var rPts = 0
+                        var rPrev = 0f
+                        var rLastX = 0f
+                        var rLastY = 0f
+
+                        fun flushRef() {
+                            if (rPts == 1) drawGoldDiamond(rLastX, rLastY, 3.8.dp.toPx())
+                            else if (rPts >= 2) {
+                                drawPath(refPath, Color(0x46FFCA7A), style = loopbackHaloStroke)
+                                drawPath(refPath, VtColors.Gold, style = loopbackCoreStroke)
+                            }
+                            refPath.reset()
+                            rPts = 0
+                        }
+
+                        for (i in first until end) {
+                            val p = arr[i]
+                            if (p.isNaN()) {
+                                if (rPts > 0) flushRef()
+                                continue
+                            }
+                            val px = xAt(origin + i * LivePitchTrack.STEP)
+                            val py = yAt(p.toDouble())
+                            if (rPts > 0 && abs(p - rPrev) >= 2.0f) {
+                                flushRef()
+                            }
+                            if (rPts == 0) refPath.moveTo(px, py) else refPath.lineTo(px, py)
+                            rPts++
+                            rPrev = p
+                            rLastX = px
+                            rLastY = py
+                        }
+                        if (rPts > 0) flushRef()
+                    }
+
+                    // 2. Top layer: Mic vocal pitch (crisp thin line, Mint/Coral/Sky — never Gold)
+                    if (liveTrack != null && liveTrack.count > 0) {
+                        val winStart = max(liveTrack.originSeconds, leftTime)
+                        val winEnd = min(liveTrack.duration, leftTime + span)
+                        val first = max(0, liveTrack.indexOf(winStart) - 1)
+                        val end = min(liveTrack.count, liveTrack.indexOf(winEnd) + 2)
+                        val arr = liveTrack.pitches
+                        val origin = liveTrack.originSeconds
+                        userPath.reset()
+                        var uPts = 0
+                        var uCol = -1
+                        var uPrev = 0f
+                        var uLastX = 0f
+                        var uLastY = 0f
+
+                        fun flushDualMic() {
+                            if (uPts == 1) drawCircle(userColors[uCol], radius = 2.1.dp.toPx(), center = Offset(uLastX, uLastY))
+                            else if (uPts >= 2) drawPath(userPath, userColors[uCol], style = userStroke)
+                            userPath.reset()
+                            uPts = 0
+                        }
+
+                        for (i in first until end) {
+                            val p = arr[i]
+                            if (p.isNaN()) {
+                                if (uPts > 0) flushDualMic()
+                                continue
+                            }
+                            val t = origin + i * LivePitchTrack.STEP
+                            val rp = liveRefTrack?.at(t) ?: Float.NaN
+                            val col = when {
+                                rp.isNaN() -> 2
+                                abs(p - rp) * 100.0 <= PitchSession.IN_TUNE_CENTS -> 0
+                                else -> 1
+                            }
+                            val px = xAt(t)
+                            val py = yAt(p.toDouble())
+                            if (uPts > 0 && (abs(p - uPrev) >= 2.0f || col != uCol)) {
+                                if (abs(p - uPrev) < 2.0f) {
+                                    userPath.lineTo(px, py)
+                                    uPts++
+                                }
+                                flushDualMic()
+                            }
+                            if (uPts == 0) userPath.moveTo(px, py) else userPath.lineTo(px, py)
+                            uCol = col
+                            uPts++
+                            uPrev = p
+                            uLastX = px
+                            uLastY = py
+                        }
+                        if (uPts > 0) flushDualMic()
+                    }
+                } else if (liveTrack != null && liveTrack.count > 0) {
                     val winStart = max(liveTrack.originSeconds, leftTime)
                     val winEnd = min(liveTrack.duration, leftTime + span)
                     val first = max(0, liveTrack.indexOf(winStart) - 1)
@@ -644,6 +827,38 @@ fun PitchChartCanvas(
                 }
             }
 
+            if (liveDualMode) {
+                val pillX = plotLeft + 6.dp.toPx()
+                val pillY = plotTop + 5.dp.toPx()
+                val pillH = 20.dp.toPx()
+                val pillW = (if (compactMode) 152.dp else 166.dp).toPx()
+                drawRoundRect(
+                    color = Color(0xC20D1620),
+                    topLeft = Offset(pillX, pillY),
+                    size = Size(pillW, pillH),
+                    cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                )
+                drawRoundRect(
+                    color = Color(0xFF334C5E),
+                    topLeft = Offset(pillX, pillY),
+                    size = Size(pillW, pillH),
+                    cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                    style = Stroke(width = 0.8.dp.toPx())
+                )
+                val cy = pillY + pillH * 0.5f
+                val gx1 = pillX + 7.dp.toPx()
+                drawLine(Color(0x55FFCA7A), Offset(gx1, cy), Offset(gx1 + 16.dp.toPx(), cy), strokeWidth = 5.5.dp.toPx(), cap = StrokeCap.Round)
+                drawLine(VtColors.Gold, Offset(gx1, cy), Offset(gx1 + 16.dp.toPx(), cy), strokeWidth = 1.9.dp.toPx(), cap = StrokeCap.Round)
+                drawGoldDiamond(gx1 + 8.dp.toPx(), cy, 3.6.dp.toPx())
+                drawContext.canvas.nativeCanvas.drawText("内录(金带)", gx1 + 21.dp.toPx(), cy + 3.5.dp.toPx(), dualLegendLoopPaint)
+
+                val mx1 = pillX + (if (compactMode) 76.dp else 83.dp).toPx()
+                drawLine(VtColors.Mint, Offset(mx1, cy), Offset(mx1 + 15.dp.toPx(), cy), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                drawCircle(VtColors.Mint, radius = 3.5.dp.toPx(), center = Offset(mx1 + 7.5.dp.toPx(), cy))
+                drawCircle(Color(0xE0F0F6F8), radius = 3.5.dp.toPx(), center = Offset(mx1 + 7.5.dp.toPx(), cy), style = Stroke(width = 1.dp.toPx()))
+                drawContext.canvas.nativeCanvas.drawText("麦克风(细线)", mx1 + 19.dp.toPx(), cy + 3.5.dp.toPx(), dualLegendMicPaint)
+            }
+
             val cursorX = xAt(seconds).coerceIn(plotLeft, plotRight)
             val cursorTop = plotTop - 2.dp.toPx()
             drawLine(VtColors.Mint, Offset(cursorX, cursorTop), Offset(cursorX, plotBottom), strokeWidth = 1.5.dp.toPx())
@@ -654,16 +869,33 @@ fun PitchChartCanvas(
             triPath.close()
             drawPath(triPath, VtColors.Mint)
 
-            if (!livePaused && !liveUserMidi.isNaN()) {
-                val uy = yAt(liveUserMidi.toDouble()).coerceIn(plotTop, plotBottom)
-                drawLine(
-                    color = liveAccColor.copy(alpha = 0.45f),
-                    start = Offset(plotLeft, uy),
-                    end = Offset(cursorX, uy),
-                    strokeWidth = 1.dp.toPx(),
-                    pathEffect = liveGuideDashEffect
-                )
-                drawCircle(liveAccColor, radius = 5.dp.toPx(), center = Offset(cursorX, uy))
+            if (!livePaused) {
+                if (liveDualMode && !liveRefMidi.isNaN()) {
+                    val ry = yAt(liveRefMidi.toDouble()).coerceIn(plotTop, plotBottom)
+                    drawLine(
+                        color = VtColors.Gold.copy(alpha = 0.50f),
+                        start = Offset(plotLeft, ry),
+                        end = Offset(cursorX, ry),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = liveGuideDashEffect
+                    )
+                    drawGoldDiamond(cursorX, ry, 6.dp.toPx())
+                }
+                if (!liveUserMidi.isNaN()) {
+                    val uy = yAt(liveUserMidi.toDouble()).coerceIn(plotTop, plotBottom)
+                    drawLine(
+                        color = liveAccColor.copy(alpha = 0.45f),
+                        start = Offset(plotLeft, uy),
+                        end = Offset(cursorX, uy),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = liveGuideDashEffect
+                    )
+                    val dotR = (if (liveDualMode) 5.2.dp else 5.dp).toPx()
+                    drawCircle(liveAccColor, radius = dotR, center = Offset(cursorX, uy))
+                    if (liveDualMode) {
+                        drawCircle(Color(0xE0F0F6F8), radius = dotR, center = Offset(cursorX, uy), style = micRingStroke)
+                    }
+                }
             }
             return@Canvas
         }
@@ -1519,22 +1751,31 @@ fun LiveCentGaugeBar(
     liveUserMidiProvider: () -> Float,
     scaleGuide: ScaleGuide,
     scaleRoot: Int,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveDualMode: Boolean = false,
+    liveRefMidiProvider: () -> Float = { Float.NaN }
 ) {
+    val density = LocalDensity.current
+    val diamondPath = remember { Path() }
+    val diamondStroke = remember(density) { Stroke(width = with(density) { 1.4.dp.toPx() }) }
+    val ringStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
         if (w < 20f || h < 8f) return@Canvas
         val midi = liveUserMidiProvider()
+        val refMidi = if (liveDualMode) liveRefMidiProvider() else Float.NaN
         val r = h * 0.45f
         val midX = w * 0.5f
+        val midY = h * 0.5f
+        val bothVoiced = liveDualMode && !midi.isNaN() && !refMidi.isNaN()
 
         drawRoundRect(
             color = Color(0xCC0E1822),
             cornerRadius = CornerRadius(r, r)
         )
-        // +-25c Mint in-tune zone
-        val okHalf = w * 0.25f
+        // +-25c (or +-35c dual) Mint in-tune zone
+        val okHalf = w * (if (bothVoiced) 0.35f else 0.25f)
         drawRect(
             color = Color(0x2E74DFCA),
             topLeft = Offset(midX - okHalf, 1.dp.toPx()),
@@ -1552,21 +1793,58 @@ fun LiveCentGaugeBar(
             end = Offset(midX, h),
             strokeWidth = 1.2.dp.toPx()
         )
-        if (!midi.isNaN()) {
-            val ev = scaleGuide.evaluatePitch(midi, scaleRoot)
-            val ac = abs(ev.cents)
-            val dotCol = when {
-                !ev.inScale || ac > 40.0 -> VtColors.Coral
-                ac > 25.0 -> VtColors.Gold
-                else -> VtColors.Mint
-            }
-            val frac = (ev.cents.coerceIn(-50.0, 50.0) / 50.0).toFloat()
+
+        fun drawGaugeDiamond(cx: Float) {
+            val dr = (h * 0.38f).coerceAtLeast(3.dp.toPx())
+            diamondPath.reset()
+            diamondPath.moveTo(cx, midY - dr)
+            diamondPath.lineTo(cx + dr, midY)
+            diamondPath.lineTo(cx, midY + dr)
+            diamondPath.lineTo(cx - dr, midY)
+            diamondPath.close()
+            drawPath(diamondPath, Color(0x66FFCA7A))
+            drawPath(diamondPath, VtColors.Gold, style = diamondStroke)
+        }
+
+        if (bothVoiced) {
+            drawGaugeDiamond(midX)
+            val diffCents = (midi - refMidi) * 100.0
+            val dotCol = if (abs(diffCents) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
+            val frac = (diffCents.coerceIn(-50.0, 50.0) / 50.0).toFloat()
             val dotX = midX + frac * (w * 0.5f - h * 0.45f)
-            drawCircle(
-                color = dotCol,
-                radius = (h * 0.36f).coerceAtLeast(3.dp.toPx()),
-                center = Offset(dotX, h * 0.5f)
-            )
+            val dotR = (h * 0.36f).coerceAtLeast(3.dp.toPx())
+            drawCircle(color = dotCol, radius = dotR, center = Offset(dotX, midY))
+            drawCircle(color = Color(0xE0F0F6F8), radius = dotR, center = Offset(dotX, midY), style = ringStroke)
+        } else {
+            if (liveDualMode && !refMidi.isNaN()) {
+                val rEv = scaleGuide.evaluatePitch(refMidi, scaleRoot)
+                val rFrac = (rEv.cents.coerceIn(-50.0, 50.0) / 50.0).toFloat()
+                drawGaugeDiamond(midX + rFrac * (w * 0.5f - h * 0.45f))
+            }
+            if (!midi.isNaN()) {
+                val ev = scaleGuide.evaluatePitch(midi, scaleRoot)
+                val ac = abs(ev.cents)
+                val dotCol = if (liveDualMode) {
+                    when {
+                        !ev.inScale || ac > 40.0 -> VtColors.Coral
+                        ac <= 25.0 -> VtColors.Mint
+                        else -> VtColors.Sky
+                    }
+                } else {
+                    when {
+                        !ev.inScale || ac > 40.0 -> VtColors.Coral
+                        ac > 25.0 -> VtColors.Gold
+                        else -> VtColors.Mint
+                    }
+                }
+                val frac = (ev.cents.coerceIn(-50.0, 50.0) / 50.0).toFloat()
+                val dotX = midX + frac * (w * 0.5f - h * 0.45f)
+                val dotR = (h * 0.36f).coerceAtLeast(3.dp.toPx())
+                drawCircle(color = dotCol, radius = dotR, center = Offset(dotX, midY))
+                if (liveDualMode) {
+                    drawCircle(color = Color(0xE0F0F6F8), radius = dotR, center = Offset(dotX, midY), style = ringStroke)
+                }
+            }
         }
     }
 }

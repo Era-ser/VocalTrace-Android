@@ -82,6 +82,7 @@ import androidx.core.content.ContextCompat
 import com.vocaltrace.android.engine.LiveInputSource
 import com.vocaltrace.android.engine.LyricTokenizer
 import com.vocaltrace.android.engine.PitchMap
+import com.vocaltrace.android.engine.PitchSession
 import com.vocaltrace.android.engine.PlaylistItemState
 import com.vocaltrace.android.engine.ScaleGuide
 import com.vocaltrace.android.ui.ActivitySeekBar
@@ -212,10 +213,11 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
     val saveEnhancedLrcLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) vm.exportEnhancedLrc(uri)
     }
-    var pendingMicMode by remember { mutableIntStateOf(0) } // 0 = follow-along, 1 = live mic, 2 = live system loopback
+    var pendingMicMode by remember { mutableIntStateOf(0) } // 0 = follow-along, 1 = live mic, 2 = live system loopback, 3 = live dual
     val loopbackProjectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK && res.data != null) {
-            vm.enterSystemLoopbackMode(res.resultCode, res.data!!)
+            if (pendingMicMode == 3) vm.enterDualLiveMode(res.resultCode, res.data!!)
+            else vm.enterSystemLoopbackMode(res.resultCode, res.data!!)
         } else {
             vm.onLoopbackPermissionDenied()
         }
@@ -233,6 +235,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
             when (pendingMicMode) {
                 1 -> vm.enterLivePitchMode()
                 2 -> launchLoopbackConsent()
+                3 -> launchLoopbackConsent()
                 else -> vm.toggleMic()
             }
         }
@@ -251,8 +254,16 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
 
     fun requestStartLoopback() {
         if (!vm.loopbackSupported) return
+        pendingMicMode = 2
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launchLoopbackConsent()
-        else { pendingMicMode = 2; micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    fun requestStartDualLive() {
+        if (!vm.loopbackSupported) return
+        pendingMicMode = 3
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launchLoopbackConsent()
+        else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
     var showImportMenu by remember { mutableStateOf(false) }
@@ -417,7 +428,11 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                         }
                         Text(
                             text = if (vm.liveMode) {
-                                if (vm.liveSource == LiveInputSource.SystemLoopback) "内录测音" else "实时测音"
+                                when (vm.liveSource) {
+                                    LiveInputSource.Dual -> "双路跟唱"
+                                    LiveInputSource.SystemLoopback -> "内录测音"
+                                    else -> "实时测音"
+                                }
                             } else if (isLandscape && song != null) song.name else "声迹",
                             color = VtColors.Ink,
                             fontWeight = FontWeight.Bold,
@@ -450,6 +465,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                         )
                         Box {
                             val liveText = when {
+                                vm.liveMode && vm.liveSource == LiveInputSource.Dual -> "双路●"
                                 vm.liveMode && vm.liveSource == LiveInputSource.SystemLoopback -> "内录●"
                                 vm.liveMode -> "麦测音●"
                                 else -> "测音 ▾"
@@ -469,6 +485,11 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                                     )
                                     HorizontalDivider()
                                     DropdownMenuItem(
+                                        text = { Text((if (vm.liveSource == LiveInputSource.Dual) "✓ " else "") + "输入源：内录 + 麦克风（双路 · 请戴耳机）") },
+                                        enabled = vm.loopbackSupported,
+                                        onClick = { showLiveMenu = false; requestStartDualLive() }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text((if (vm.liveSource == LiveInputSource.Microphone) "✓ " else "") + "输入源：麦克风") },
                                         onClick = { showLiveMenu = false; requestStartLiveMic() }
                                     )
@@ -478,6 +499,11 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                                         onClick = { showLiveMenu = false; requestStartLoopback() }
                                     )
                                 } else {
+                                    DropdownMenuItem(
+                                        text = { Text("双路跟唱：内录 + 麦克风（请戴耳机）") },
+                                        enabled = vm.loopbackSupported,
+                                        onClick = { showLiveMenu = false; requestStartDualLive() }
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("麦克风实时测音（纯 YIN）") },
                                         onClick = { showLiveMenu = false; requestStartLiveMic() }
@@ -643,12 +669,15 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                             compactMode = isLandscape,
                             micActive = vm.micActive,
                             liveMode = vm.liveMode,
+                            liveDualMode = vm.liveSource == LiveInputSource.Dual,
                             livePaused = vm.livePaused,
                             liveTrack = vm.liveTrack,
+                            liveRefTrack = vm.liveRefTrack,
                             liveSecondsProvider = { vm.liveSeconds },
                             scaleGuide = vm.scaleGuide,
                             scaleRoot = vm.scaleRoot,
                             liveUserMidiProvider = { vm.liveUserMidi },
+                            liveRefMidiProvider = { vm.liveRefMidi },
                             traceVersionProvider = { vm.traceVersion },
                             loopStart = vm.loopStart,
                             loopEnd = vm.loopEnd,
@@ -665,7 +694,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
 
                         if (!isLandscape) {
                             if (vm.liveMode) {
-                                if (vm.livePaused && vm.liveTrack.duration > 0.2) {
+                                if (vm.livePaused && vm.liveDuration > 0.2) {
                                     LiveSeekSlider(vm, modifier = Modifier.fillMaxWidth().height(28.dp))
                                 }
                             } else {
@@ -750,7 +779,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                             )
                             VtPillButton(text = "取消", compact = true, onClick = { vm.cancelAnalysis() })
                         } else if (vm.liveMode) {
-                            if (vm.livePaused && vm.liveTrack.duration > 0.2) {
+                            if (vm.livePaused && vm.liveDuration > 0.2) {
                                 LiveSeekSlider(vm, modifier = Modifier.weight(1f).height(20.dp))
                             } else {
                                 Text(
@@ -1698,8 +1727,8 @@ private fun LiveTimeReadoutText(vm: VocalTraceViewModel, fontSizeSp: Float) {
 
 @Composable
 private fun LiveSeekSlider(vm: VocalTraceViewModel, modifier: Modifier = Modifier) {
-    val minSec = vm.liveTrack.originSeconds.toFloat()
-    val maxSec = vm.liveTrack.duration.toFloat().coerceAtLeast(minSec + 0.1f)
+    val minSec = vm.liveOrigin.toFloat()
+    val maxSec = vm.liveDuration.toFloat().coerceAtLeast(minSec + 0.1f)
     val curSec by remember(vm) {
         derivedStateOf { vm.liveSeconds.toFloat().coerceIn(minSec, maxSec) }
     }
@@ -1718,6 +1747,146 @@ private fun LiveSeekSlider(vm: VocalTraceViewModel, modifier: Modifier = Modifie
 
 @Composable
 private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
+    if (vm.liveSource == LiveInputSource.Dual) {
+        val dual by remember(vm) {
+            derivedStateOf {
+                val u = vm.liveUserMidi
+                val r = vm.liveRefMidi
+                val uVoiced = !u.isNaN()
+                val rVoiced = !r.isNaN()
+                val refNote = if (!rVoiced) "—" else {
+                    val nearest = r.roundToInt()
+                    if (vm.showJianpu) PitchMap.jianpu(nearest, vm.keyRoot) else PitchMap.name(nearest)
+                }
+                val micNote: String
+                val micCol: Color
+                val badgeTxt: String
+                val badgeCol: Color
+                if (uVoiced && rVoiced) {
+                    val uEval = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
+                    micNote = if (vm.showJianpu) PitchMap.jianpu(uEval.nearestMidi, vm.keyRoot) else PitchMap.name(uEval.nearestMidi)
+                    val diff = (u - r) * 100.0
+                    val dInt = diff.roundToInt()
+                    val ok = abs(diff) <= PitchSession.IN_TUNE_CENTS
+                    micCol = if (ok) VtColors.Mint else VtColors.Coral
+                    badgeCol = micCol
+                    badgeTxt = if (abs(dInt) <= 10) "准确" else if (dInt > 0) "+${dInt}¢" else "${dInt}¢"
+                } else if (uVoiced) {
+                    val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
+                    val ac = abs(ev.cents)
+                    micNote = if (vm.showJianpu) PitchMap.jianpu(ev.nearestMidi, vm.keyRoot) else PitchMap.name(ev.nearestMidi)
+                    micCol = when {
+                        !ev.inScale || ac > 40.0 -> VtColors.Coral
+                        ac <= 25.0 -> VtColors.Mint
+                        else -> VtColors.Sky
+                    }
+                    val cInt = ev.cents.roundToInt()
+                    badgeCol = micCol
+                    badgeTxt = if (!ev.inScale) "调外" else if (abs(cInt) <= 10) "准确" else if (cInt > 0) "+${cInt}¢" else "${cInt}¢"
+                } else {
+                    micNote = "—"
+                    micCol = VtColors.Muted
+                    badgeCol = if (rVoiced) VtColors.Gold else VtColors.Muted
+                    badgeTxt = if (rVoiced) "等待跟唱" else "等待发声"
+                }
+                val score = vm.liveDualScore
+                Pair(Pair(refNote, micNote), Triple(micCol, badgeTxt to badgeCol, score))
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = VtColors.Surface,
+            border = BorderStroke(1.dp, VtColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column {
+                            Text("◆ 内录(金带)", color = VtColors.Gold, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(dual.first.first, color = VtColors.Gold, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                        }
+                        Column {
+                            Text("● 麦克风(细线)", color = VtColors.Mint, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(dual.first.second, color = dual.second.first, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (dual.second.third >= 0) {
+                            val sc = dual.second.third
+                            val scCol = when {
+                                sc >= 80 -> VtColors.Mint
+                                sc >= 60 -> VtColors.Gold
+                                else -> VtColors.Coral
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = scCol.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, scCol.copy(alpha = 0.65f))
+                            ) {
+                                Text(
+                                    text = "${sc}分",
+                                    color = scCol,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = dual.second.second.second.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, dual.second.second.second.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = dual.second.second.first,
+                                color = dual.second.second.second,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                        VtPillButton(
+                            text = if (vm.scaleGuide == ScaleGuide.Off) "音阶 ▾" else "${vm.scaleGuide.shortTag(vm.scaleRoot)} ▾",
+                            selected = vm.scaleGuide != ScaleGuide.Off,
+                            compact = true,
+                            onClick = onScaleClick
+                        )
+                    }
+                }
+                Spacer(Modifier.height(5.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("-50¢", color = VtColors.Muted, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp)
+                    LiveCentGaugeBar(
+                        liveUserMidiProvider = { vm.liveUserMidi },
+                        scaleGuide = vm.scaleGuide,
+                        scaleRoot = vm.scaleRoot,
+                        liveDualMode = true,
+                        liveRefMidiProvider = { vm.liveRefMidi },
+                        modifier = Modifier.weight(1f).height(14.dp)
+                    )
+                    Text("+50¢", color = VtColors.Muted, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp)
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = if (vm.livePaused) "❚❚ 已冻结回看" else "建议戴耳机防串音 · 内录=金色宽带/菱形 ◇ · 麦克风=青/红细线/圆点 ●",
+                    color = if (vm.livePaused) VtColors.Gold else VtColors.Muted,
+                    fontSize = 9.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        return
+    }
     val info by remember(vm) {
         derivedStateOf {
             val u = vm.liveUserMidi
@@ -1821,6 +1990,60 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
 
 @Composable
 private fun InlineLiveTunerBadge(vm: VocalTraceViewModel) {
+    if (vm.liveSource == LiveInputSource.Dual) {
+        val dual by remember(vm) {
+            derivedStateOf {
+                val u = vm.liveUserMidi
+                val r = vm.liveRefMidi
+                val rTxt = if (r.isNaN()) "—" else {
+                    val nr = r.roundToInt()
+                    if (vm.showJianpu) PitchMap.jianpu(nr, vm.keyRoot) else PitchMap.name(nr)
+                }
+                val uTxt: String
+                val uCol: Color
+                val diffTxt: String
+                if (!u.isNaN() && !r.isNaN()) {
+                    val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
+                    uTxt = if (vm.showJianpu) PitchMap.jianpu(ev.nearestMidi, vm.keyRoot) else PitchMap.name(ev.nearestMidi)
+                    val d = (u - r) * 100.0
+                    val dInt = d.roundToInt()
+                    uCol = if (abs(d) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
+                    diffTxt = if (abs(dInt) <= 10) "✓" else if (dInt > 0) "+${dInt}¢" else "${dInt}¢"
+                } else if (!u.isNaN()) {
+                    val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
+                    val ac = abs(ev.cents)
+                    uTxt = if (vm.showJianpu) PitchMap.jianpu(ev.nearestMidi, vm.keyRoot) else PitchMap.name(ev.nearestMidi)
+                    uCol = when {
+                        !ev.inScale || ac > 40.0 -> VtColors.Coral
+                        ac <= 25.0 -> VtColors.Mint
+                        else -> VtColors.Sky
+                    }
+                    diffTxt = ""
+                } else {
+                    uTxt = "—"
+                    uCol = VtColors.Muted
+                    diffTxt = ""
+                }
+                Triple("◆$rTxt", "●$uTxt" to uCol, diffTxt)
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(dual.first, color = VtColors.Gold, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp, maxLines = 1)
+            Text(dual.second.first, color = dual.second.second, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp, maxLines = 1)
+            LiveCentGaugeBar(
+                liveUserMidiProvider = { vm.liveUserMidi },
+                scaleGuide = vm.scaleGuide,
+                scaleRoot = vm.scaleRoot,
+                liveDualMode = true,
+                liveRefMidiProvider = { vm.liveRefMidi },
+                modifier = Modifier.width(64.dp).height(10.dp)
+            )
+            if (dual.third.isNotEmpty()) {
+                Text(dual.third, color = dual.second.second, fontWeight = FontWeight.Bold, fontSize = 10.5.sp, maxLines = 1)
+            }
+        }
+        return
+    }
     val info by remember(vm) {
         derivedStateOf {
             val u = vm.liveUserMidi

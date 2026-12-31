@@ -213,7 +213,8 @@ class LivePitchTrack {
 
 enum class LiveInputSource {
     Microphone,
-    SystemLoopback
+    SystemLoopback,
+    Dual
 }
 
 class LivePitchProcessor {
@@ -487,6 +488,8 @@ class PitchSession(frameCount: Int) {
     }
 
     companion object {
+        const val IN_TUNE_CENTS = 35.0
+
         fun frameAccuracy(userMidi: Float, refMidi: Float): Double {
             if (userMidi.isNaN() || refMidi.isNaN()) return Double.NaN
             val cents = abs((userMidi - refMidi) * 100.0)

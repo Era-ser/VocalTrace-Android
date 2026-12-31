@@ -5,6 +5,7 @@ import com.vocaltrace.android.engine.ChordQuality
 import com.vocaltrace.android.engine.ChordSegment
 import com.vocaltrace.android.engine.ChordTracker
 import com.vocaltrace.android.engine.GuitarChordLibrary
+import com.vocaltrace.android.engine.LiveInputSource
 import com.vocaltrace.android.engine.LivePitchFrame
 import com.vocaltrace.android.engine.LivePitchProcessor
 import com.vocaltrace.android.engine.LivePitchTrack
@@ -814,5 +815,67 @@ class VocalTraceEngineTest {
             assertTrue("Expected C4 (~60) after gap, got ${postOut.last().midi}",
                 !postOut.last().midi.isNaN() && abs(postOut.last().midi - 60f) < 0.15f)
         }
+    }
+
+    @Test
+    fun testDualLiveModeTracksAndScoring() {
+        assertTrue(LiveInputSource.entries.contains(LiveInputSource.Dual))
+
+        val refProc = LivePitchProcessor()
+        val refResampler = LoopbackResampler(48000, 2, refProc, initialVocalFocus = false)
+        val micProc = LivePitchProcessor()
+
+        val refTrack = LivePitchTrack()
+        val micTrack = LivePitchTrack()
+
+        // 1. Feed 48 kHz stereo A4 (440 Hz) into loopback resampler -> refTrack
+        val loopFrames = 960 // 20 ms @ 48 kHz
+        val loopPcm = ShortArray(loopFrames * 2)
+        var ls = 0
+        for (c in 0 until 20) {
+            for (i in 0 until loopFrames) {
+                val t = ls++.toDouble() / 48000.0
+                val v = (0.24 * 32767.0 * sin(2.0 * PI * 440.0 * t)).toInt().coerceIn(-32768, 32767).toShort()
+                loopPcm[i * 2] = v
+                loopPcm[i * 2 + 1] = v
+            }
+            val now = (c + 1) * 0.020
+            refResampler.pushPcm16(loopPcm, loopPcm.size, now)
+        }
+        val refOut = ArrayList<LivePitchFrame>()
+        refProc.drain(refOut)
+        assertTrue("Expected >= 5 loopback frames, got ${refOut.size}", refOut.size >= 5)
+        for (f in refOut) refTrack.record(f.timeSec, f.midi)
+
+        // 2. Feed 12 kHz mono: first 10 chunks A4 (unison), next 10 chunks A#4 (+100 cents) -> micTrack
+        val micFrames = 240 // 20 ms @ 12 kHz
+        val micPcm = ShortArray(micFrames)
+        var ms = 0
+        for (c in 0 until 20) {
+            val freq = if (c < 10) 440.0 else 466.1638
+            for (i in 0 until micFrames) {
+                val t = ms++.toDouble() / 12000.0
+                micPcm[i] = (0.24 * 32767.0 * sin(2.0 * PI * freq * t)).toInt().coerceIn(-32768, 32767).toShort()
+            }
+            micProc.push(micPcm, micFrames, (c + 1) * 0.020)
+        }
+        val micOut = ArrayList<LivePitchFrame>()
+        micProc.drain(micOut)
+        assertTrue("Expected >= 5 mic frames, got ${micOut.size}", micOut.size >= 5)
+        for (f in micOut) micTrack.record(f.timeSec, f.midi)
+
+        // 3. Verify independent accurate pitch tracking + PitchSession scoring
+        assertTrue("Loopback A4 mismatch: ${refTrack.lastMidi}", abs(refTrack.lastMidi - 69f) < 0.15f)
+        assertTrue("Mic A#4 mismatch: ${micTrack.lastMidi}", abs(micTrack.lastMidi - 70f) < 0.2f)
+
+        val unisonAcc = PitchSession.frameAccuracy(69.05f, 69.0f)
+        val sharpAcc = PitchSession.frameAccuracy(70.0f, 69.0f)
+        assertTrue("Unison should score > 0.99, got $unisonAcc", unisonAcc > 0.99)
+        assertTrue("1 semitone sharp should score < 0.50, got $sharpAcc", sharpAcc < 0.50)
+
+        // 4. Combined Y range covers both tracks cleanly
+        val combinedLow = minOf(refTrack.low, micTrack.low)
+        val combinedHigh = maxOf(refTrack.high, micTrack.high)
+        assertTrue("Combined range must cover A4..A#4: $combinedLow..$combinedHigh", combinedLow <= 68 && combinedHigh >= 71)
     }
 }
