@@ -1,0 +1,9 @@
+FunAudioLLM / SenseVoiceSmall Notice
+
+The optional local SenseVoiceSmall int8 ONNX model (`models/sense-voice/`) is converted from:
+  https://github.com/FunAudioLLM/SenseVoice
+
+License terms are governed by the upstream FunASR / ModelScope license:
+  https://github.com/modelscope/FunASR?tab=readme-ov-file#license
+
+Model weights are NOT committed to this repository; review the upstream license before redistributing model files.

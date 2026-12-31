@@ -1,0 +1,30 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+.cxx/
+captures/
+.navigation/
+output-metadata.json
+
+# IDE & local SDK path
+.idea/
+*.iml
+local.properties
+
+# Built APKs / bundles & keystores
+*.apk
+*.aab
+*.ap_
+*.jks
+*.keystore
+
+# Large Full-edition ONNX models & SenseVoice pack (exceeds GitHub 100 MB limit;
+# keep app/src/main/assets/models/swift-f0.onnx [132 KB] tracked so Lite builds out of the box)
+app/src/full/assets/models/*.onnx
+app/src/full/assets/models/sense-voice/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
