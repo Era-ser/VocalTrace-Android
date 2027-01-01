@@ -131,8 +131,41 @@ class LivePitchTrack {
     fun indexOf(seconds: Double): Int = ((seconds - originSeconds) / STEP).roundToInt()
 
     fun at(seconds: Double): Float {
-        val idx = indexOf(seconds)
-        return if (idx in 0 until count) pitches[idx] else Float.NaN
+        val i = indexOf(seconds)
+        return if (i in 0 until count) pitches[i] else Float.NaN
+    }
+
+    fun atNearest(seconds: Double, tolerance: Double): Float {
+        val exact = at(seconds)
+        if (!exact.isNaN() || tolerance <= 0.0) return exact
+        val center = indexOf(seconds)
+        val maxStep = ceil(tolerance / STEP).toInt()
+        for (d in 1..maxStep) {
+            if (d * STEP > tolerance + 1e-9) break
+            val lo = center - d
+            if (lo in 0 until count && !pitches[lo].isNaN()) return pitches[lo]
+            val hi = center + d
+            if (hi in 0 until count && !pitches[hi].isNaN()) return pitches[hi]
+        }
+        return Float.NaN
+    }
+
+    fun copyFrom(other: LivePitchTrack) {
+        if (this === other) return
+        if (pitches.size != other.pitches.size) {
+            pitches = other.pitches.copyOf()
+        } else {
+            System.arraycopy(other.pitches, 0, pitches, 0, other.pitches.size)
+        }
+        originSeconds = other.originSeconds
+        duration = other.duration
+        count = other.count
+        low = other.low
+        high = other.high
+        lastMidi = other.lastMidi
+        voicedFrames = other.voicedFrames
+        lastIndex = other.lastIndex
+        lastRecordedMidi = other.lastRecordedMidi
     }
 
     private fun ensureIndex(idx: Int) {
@@ -222,6 +255,8 @@ class LivePitchProcessor {
     private val window = FloatArray(PitchTracker.WINDOW)
     private val diff = DoubleArray(PitchTracker.MAX_LAG + 1)
     private val norm = DoubleArray(PitchTracker.MAX_LAG + 1)
+    private var vocals: LiveVocalSeparator? = null
+    @Volatile var vocalFocus: Boolean = false
     private var pcmScratch = FloatArray(512)
     private var highPass = PitchTracker.Biquad.highPass(PitchTracker.RATE.toDouble(), 85.0)
     private var lowPass = PitchTracker.Biquad.lowPass(PitchTracker.RATE.toDouble(), 3000.0)
@@ -236,6 +271,11 @@ class LivePitchProcessor {
     @Volatile var inputLevel: Float = 0f
         private set
 
+    fun configureLoopback(vocalFocus: Boolean) {
+        vocals = LiveVocalSeparator()
+        this.vocalFocus = vocalFocus
+    }
+
     fun drain(out: MutableList<LivePitchFrame>) {
         synchronized(pending) {
             while (pending.isNotEmpty()) {
@@ -248,14 +288,14 @@ class LivePitchProcessor {
         if (sampleCount <= 0) return
         if (pcmScratch.size < sampleCount) pcmScratch = FloatArray(sampleCount)
         for (i in 0 until sampleCount) pcmScratch[i] = pcm[i] / 32768f
-        pushFloats(pcmScratch, sampleCount, receivedSec, suppressVoicing = false)
+        pushFloats(pcmScratch, sampleCount, receivedSec)
     }
 
     fun pushFloats(
         pcm: FloatArray,
         sampleCount: Int,
         receivedSec: Double,
-        suppressVoicing: Boolean = false
+        side: FloatArray? = null
     ) {
         if (sampleCount <= 0) return
         if (!lastReceivedSec.isNaN() && receivedSec - lastReceivedSec > 0.25) {
@@ -266,6 +306,7 @@ class LivePitchProcessor {
             voicedOpen = false
             highPass = PitchTracker.Biquad.highPass(PitchTracker.RATE.toDouble(), 85.0)
             lowPass = PitchTracker.Biquad.lowPass(PitchTracker.RATE.toDouble(), 3000.0)
+            vocals?.reset()
         }
         lastReceivedSec = receivedSec
 
@@ -283,24 +324,31 @@ class LivePitchProcessor {
             sum += v
             sq += v * v
         }
+        val sep = vocals
+        if (sep != null && side != null) sep.appendSide(side, sampleCount)
         val mean = sum / sampleCount
         val rms = sqrt(max(0.0, sq / sampleCount - mean * mean)).toFloat()
         inputLevel = min(1f, rms * 8f)
         filled = min(window.size, filled + sampleCount)
         if (filled < window.size) return
 
-        val gateThreshold = if (voicedOpen) HOLD_RMS else ONSET_RMS
-        val est = if (!suppressVoicing && rms >= gateThreshold) {
-            PitchTracker.estimate(window, diff, norm)
-        } else {
-            Float.NaN
+        val focus = sep != null && vocalFocus
+        val gateThreshold = if (sep != null) 0.003f else if (voicedOpen) HOLD_RMS else ONSET_RMS
+        var est = Float.NaN
+        if (rms >= gateThreshold) {
+            val signal = if (focus) sep!!.separate(window, side != null) else window
+            if (signal != null) est = PitchTracker.estimate(signal, diff, norm)
         }
+        if (sep != null && !focus) sep.breakPhrase(true)
+        else if (sep != null && est.isNaN()) sep.breakPhrase(false)
         voicedOpen = !est.isNaN()
 
         if (!previous.timeSec.isNaN()) {
             var mid = previous.midi
             if (!older.isNaN() && !mid.isNaN() && !est.isNaN()) {
                 mid = max(min(older, mid), min(max(older, mid), est))
+            } else if (focus && !(abs(older - mid) < 2.5f || abs(est - mid) < 2.5f)) {
+                mid = Float.NaN
             }
             lastMidi = mid
             val emitted = LivePitchFrame(mid, previous.timeSec)
@@ -323,9 +371,13 @@ class LoopbackResampler(
     private val captureRate: Int,
     channels: Int,
     private val target: LivePitchProcessor,
-    initialVocalFocus: Boolean = false
+    initialVocalFocus: Boolean = true
 ) {
-    @Volatile var vocalFocus: Boolean = initialVocalFocus
+    var vocalFocus: Boolean
+        get() = target.vocalFocus
+        set(value) {
+            target.vocalFocus = value
+        }
 
     private val ch = max(1, channels)
     private val ratio = captureRate.toDouble() / PitchTracker.RATE
@@ -337,21 +389,26 @@ class LoopbackResampler(
     private var aaSide2 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
 
     private val outMid = FloatArray(BLOCK_SAMPLES)
+    private val outSide: FloatArray? = if (ch >= 2) FloatArray(BLOCK_SAMPLES) else null
     private var outCount = 0
-    private var midSq = 0.0
-    private var sideSq = 0.0
     private var phase = 0.0
     private var prevMid = 0f
     private var prevSide = 0f
     private var hasPrev = false
     private var lastPacketSec = Double.NaN
 
+    init {
+        target.configureLoopback(initialVocalFocus)
+    }
+
     private fun resetFilters() {
         if (useAntiAlias) {
             aaMid1 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
             aaMid2 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
-            aaSide1 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
-            aaSide2 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
+            if (outSide != null) {
+                aaSide1 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
+                aaSide2 = PitchTracker.Biquad.lowPass(captureRate.toDouble(), 3600.0)
+            }
         }
     }
 
@@ -361,15 +418,13 @@ class LoopbackResampler(
 
         if (!lastPacketSec.isNaN() && receivedSec - lastPacketSec > 0.25) {
             outCount = 0
-            midSq = 0.0
-            sideSq = 0.0
             phase = 0.0
             hasPrev = false
             resetFilters()
         }
         lastPacketSec = receivedSec
 
-        val isStereo = ch >= 2
+        val isStereo = outSide != null
         for (f in 0 until frames) {
             val base = f * ch
             var mid: Float
@@ -398,21 +453,15 @@ class LoopbackResampler(
 
             while (phase <= 1.0) {
                 val frac = phase.toFloat()
-                val sm = prevMid + (mid - prevMid) * frac
-                outMid[outCount] = sm
-                midSq += sm * sm
-                if (isStereo) {
-                    val ss = prevSide + (side - prevSide) * frac
-                    sideSq += ss * ss
+                outMid[outCount] = prevMid + (mid - prevMid) * frac
+                if (outSide != null) {
+                    outSide[outCount] = prevSide + (side - prevSide) * frac
                 }
                 outCount++
                 if (outCount == BLOCK_SAMPLES) {
                     val blockTime = receivedSec - max(0, frames - 1 - f).toDouble() / captureRate
-                    val suppress = vocalFocus && isStereo && sideSq > midSq * 0.90
-                    target.pushFloats(outMid, BLOCK_SAMPLES, blockTime, suppress)
+                    target.pushFloats(outMid, BLOCK_SAMPLES, blockTime, outSide)
                     outCount = 0
-                    midSq = 0.0
-                    sideSq = 0.0
                 }
                 phase += ratio
             }
@@ -445,10 +494,14 @@ class PitchSession(frameCount: Int) {
 
     fun reset() {
         userPitches.fill(Float.NaN)
-        lastUserMidi = Float.NaN
-        lastCentsDelta = Float.NaN
         scoreSum = 0.0
         scoredFrames = 0
+        breakPhrase()
+    }
+
+    fun breakPhrase() {
+        lastUserMidi = Float.NaN
+        lastCentsDelta = Float.NaN
         lastIndex = -1
         lastRecordedMidi = Float.NaN
     }
@@ -490,9 +543,17 @@ class PitchSession(frameCount: Int) {
     companion object {
         const val IN_TUNE_CENTS = 35.0
 
-        fun frameAccuracy(userMidi: Float, refMidi: Float): Double {
+        fun pitchDeltaCents(userMidi: Float, refMidi: Float, octaveEquivalent: Boolean = false): Double {
             if (userMidi.isNaN() || refMidi.isNaN()) return Double.NaN
-            val cents = abs((userMidi - refMidi) * 100.0)
+            var delta = (userMidi - refMidi).toDouble()
+            if (octaveEquivalent) delta -= 12.0 * kotlin.math.round(delta / 12.0)
+            return delta * 100.0
+        }
+
+        fun frameAccuracy(userMidi: Float, refMidi: Float, octaveEquivalent: Boolean = false): Double {
+            val delta = pitchDeltaCents(userMidi, refMidi, octaveEquivalent)
+            if (delta.isNaN()) return Double.NaN
+            val cents = abs(delta)
             return when {
                 cents <= 35.0 -> 1.0
                 cents <= 100.0 -> 1.0 - 0.6 * (cents - 35.0) / 65.0

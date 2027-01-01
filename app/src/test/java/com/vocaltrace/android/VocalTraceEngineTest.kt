@@ -28,6 +28,7 @@ import com.vocaltrace.android.engine.SongMetadata
 import com.vocaltrace.android.engine.SpleeterSeparator
 import com.vocaltrace.android.engine.TimePitchProcessor
 import com.vocaltrace.android.engine.WavWriter
+import com.vocaltrace.android.ui.VocalTraceViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -877,5 +878,201 @@ class VocalTraceEngineTest {
         val combinedLow = minOf(refTrack.low, micTrack.low)
         val combinedHigh = maxOf(refTrack.high, micTrack.high)
         assertTrue("Combined range must cover A4..A#4: $combinedLow..$combinedHigh", combinedLow <= 68 && combinedHigh >= 71)
+
+        // 5. Octave-equivalent delta & scoring
+        assertTrue(abs(PitchSession.pitchDeltaCents(57.10f, 69.0f, false) + 1190.0) < 0.05)
+        assertEquals(0.0, PitchSession.frameAccuracy(57.10f, 69.0f, false), 1e-9)
+        assertTrue(abs(PitchSession.pitchDeltaCents(57.10f, 69.0f, true) - 10.0) < 0.05)
+        assertEquals(1.0, PitchSession.frameAccuracy(57.10f, 69.0f, true), 1e-9)
+        assertTrue(abs(PitchSession.pitchDeltaCents(80.85f, 69.0f, true) + 15.0) < 0.05)
+        assertEquals(1.0, PitchSession.frameAccuracy(80.85f, 69.0f, true), 1e-9)
+        assertEquals(0.0, PitchSession.frameAccuracy(63.0f, 69.0f, true), 1e-9)
+
+        // 6. AtNearest across unbridged >= 2.5 semitone jump & copyFrom fallback
+        val jump = LivePitchTrack()
+        jump.record(0.10, 60f)
+        jump.record(0.14, 65f)
+        assertTrue(abs(jump.atNearest(0.10, 0.030) - 60f) < 0.01f)
+        assertTrue(abs(jump.atNearest(0.12, 0.030) - 60f) < 0.01f)
+        assertTrue(jump.atNearest(0.20, 0.030).isNaN())
+        val copied = LivePitchTrack()
+        copied.copyFrom(jump)
+        assertEquals(jump.count, copied.count)
+        assertTrue(abs(copied.at(0.14) - 65f) < 0.01f)
+        assertTrue(abs(copied.lastMidi - 65f) < 0.01f)
+
+        // 7. Dual mic latency alignment helper
+        assertTrue(abs(VocalTraceViewModel.alignDualMicTime(5.0, 10.0, 9.95, 100) - 4.85) < 1e-9)
+        assertTrue(VocalTraceViewModel.alignDualMicTime(0.05, 10.0, 9.95, 100) < 0.0)
+    }
+
+    @Test
+    fun testLiveVocalSeparatorMixesAndGuards() {
+        val rate = 48000
+        val packet = rate / 50 // 20 ms
+        val notes = intArrayOf(45, 53, 58, 64, 69, 72)
+
+        fun synth(mode: String, noteList: IntArray, scale: Float = 1f): Array<ShortArray> {
+            val out = Array(noteList.size * 25) { ShortArray(packet * 2) }
+            var phase = 0.0
+            for (p in out.indices) {
+                val hz = PitchMap.hz(noteList[p / 25].toDouble())
+                val arr = out[p]
+                for (i in 0 until packet) {
+                    val t = (p * packet + i) * (2.0 * PI / rate)
+                    val mixed = mode == "wide" || mode == "center"
+                    phase += hz * (2.0 * PI / rate) * (if (mixed) 1.0 + 0.009 * sin(5.3 * t) else 1.0)
+                    var voice = if (mode == "silence") 0.0 else 0.11 * sin(phase)
+                    if (mode == "weak") {
+                        voice = 0.009 * sin(phase) + 0.10 * sin(2 * phase) +
+                            0.013 * sin(3 * phase) + 0.055 * sin(4 * phase) +
+                            0.008 * sin(5 * phase) + 0.055 * sin(6 * phase)
+                    }
+                    var left = 0.0
+                    var right = 0.0
+                    if (mixed) {
+                        voice += 0.065 * sin(2 * phase + 0.4) + 0.048 * sin(3 * phase) +
+                            0.036 * sin(4 * phase + 0.9) + 0.023 * sin(5 * phase)
+                        if (mode == "wide") {
+                            left = 0.23 * sin(147 * t) + 0.12 * sin(294 * t)
+                            right = 0.21 * sin(246.94 * t) + 0.11 * sin(369.99 * t)
+                        } else {
+                            val b = 0.085 * sin(98 * t) + 0.056 * sin(196 * t) +
+                                0.048 * sin(246.94 * t) + 0.042 * sin(293.66 * t)
+                            left = b
+                            right = b
+                        }
+                    }
+                    arr[i * 2] = ((voice + left) * scale * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                    arr[i * 2 + 1] = ((voice + right) * scale * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                }
+            }
+            return out
+        }
+
+        fun feed(
+            rs: LoopbackResampler,
+            proc: LivePitchProcessor,
+            packets: Array<ShortArray>,
+            noteList: IntArray,
+            start: Double,
+            checkSilence: Boolean = false
+        ): Triple<Double, Double, Int> {
+            var correct = 0
+            var total = 0
+            var elapsedNs = 0L
+            val out = ArrayList<LivePitchFrame>()
+            for (p in packets.indices) {
+                val now = start + (p + 1) * 0.020
+                val t0 = System.nanoTime()
+                rs.pushPcm16(packets[p], packets[p].size, now)
+                elapsedNs += System.nanoTime() - t0
+                out.clear()
+                proc.drain(out)
+                for (f in out) {
+                    if (checkSilence) assertTrue("False pitch during silence: ${f.midi}", f.midi.isNaN())
+                    val elapsed = f.timeSec - start
+                    if (elapsed < 0.0) continue
+                    val idx = (elapsed * 2.0).toInt()
+                    if (idx !in noteList.indices) continue
+                    val offset = elapsed - idx * 0.5
+                    if (offset < 0.1 || offset >= 0.4) continue
+                    total++
+                    if (!f.midi.isNaN() && abs(f.midi - noteList[idx]) < 0.5f) correct++
+                }
+            }
+            val acc = if (total == 0) 0.0 else correct.toDouble() / total
+            val rtf = (elapsedNs / 1e9) / (packets.size * 0.020)
+            return Triple(acc, rtf, total)
+        }
+
+        // 1. Core mixes: Tone, WeakFundamental, Silence, Center, Wide
+        val afterGap = synth("tone", intArrayOf(57))
+        for (mode in arrayOf("tone", "weak", "silence", "center", "wide")) {
+            val packets = synth(mode, notes)
+            val scores = DoubleArray(2)
+            val rtfs = DoubleArray(2)
+            for (k in 0..1) {
+                val proc = LivePitchProcessor()
+                val rs = LoopbackResampler(rate, 2, proc, initialVocalFocus = k == 1)
+                val (acc, rtf, total) = feed(rs, proc, packets, notes, 1.0, checkSilence = mode == "silence")
+                assertTrue("Too few scored frames in $mode: $total", total >= notes.size * 10)
+                scores[k] = acc
+                rtfs[k] = rtf
+                if (mode == "tone") {
+                    assertTrue("Tone regression (k=$k): $acc", acc >= 0.95)
+                    val (resumed, _, _) = feed(rs, proc, afterGap, intArrayOf(57), 3.0 + notes.size * 0.5)
+                    assertTrue("Failed to recover after 2s gap: $resumed", resumed >= 0.90)
+                }
+            }
+            if (mode == "weak") assertTrue("WeakFundamental octave error: ${scores[1]}", scores[1] >= 0.95)
+            if (mode == "center" || mode == "wide") {
+                assertTrue("Slower than real time on $mode: ${rtfs[1]}", rtfs[1] < 1.0)
+                assertTrue(
+                    "Insufficient pitch recovery on $mode: raw=${scores[0]}, focus=${scores[1]}",
+                    scores[1] >= 0.75 && scores[1] > scores[0] + 0.25
+                )
+            }
+        }
+
+        // 2. Octave-below centered accompaniment guard (A4 vocal + centered A3 odd harmonics)
+        run {
+            val octaveNotes = intArrayOf(69, 69, 69)
+            val packets = Array(octaveNotes.size * 25) { ShortArray(packet * 2) }
+            var phase = 0.0
+            var bassPhase = 0.0
+            val vHz = PitchMap.hz(69.0)
+            val bHz = PitchMap.hz(57.0)
+            for (p in packets.indices) {
+                val arr = packets[p]
+                for (i in 0 until packet) {
+                    val t = (p * packet + i) * (2.0 * PI / rate)
+                    phase += vHz * (2.0 * PI / rate) * (1.0 + 0.007 * sin(5.1 * t))
+                    bassPhase += bHz * (2.0 * PI / rate)
+                    val voice = 0.11 * sin(phase) + 0.065 * sin(2 * phase + 0.3) +
+                        0.048 * sin(3 * phase) + 0.036 * sin(4 * phase + 0.7) + 0.023 * sin(5 * phase)
+                    val bass = 0.028 * sin(bassPhase) + 0.026 * sin(3 * bassPhase) +
+                        0.022 * sin(5 * bassPhase) + 0.020 * sin(7 * bassPhase)
+                    val s = ((voice + bass) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                    arr[i * 2] = s
+                    arr[i * 2 + 1] = s
+                }
+            }
+            val proc = LivePitchProcessor()
+            val rs = LoopbackResampler(rate, 2, proc, initialVocalFocus = true)
+            val (acc, _, _) = feed(rs, proc, packets, octaveNotes, 1.0)
+            assertTrue("Octave-below accompaniment hijacked A4 vocal: $acc", acc >= 0.90)
+        }
+
+        // 3. Quiet playback (~ -34 dBFS)
+        run {
+            val packets = synth("wide", notes, scale = 0.06f)
+            val proc = LivePitchProcessor()
+            val rs = LoopbackResampler(rate, 2, proc, initialVocalFocus = true)
+            val (acc, rtf, _) = feed(rs, proc, packets, notes, 1.0)
+            assertTrue("Quiet playback degraded: acc=$acc, rtf=$rtf", rtf < 1.0 && acc >= 0.75)
+        }
+
+        // 4. Hot-toggle on -> off -> on without dropping frames
+        run {
+            val packets = synth("wide", intArrayOf(69, 69, 69))
+            val proc = LivePitchProcessor()
+            val rs = LoopbackResampler(rate, 2, proc, initialVocalFocus = true)
+            val hits = IntArray(3)
+            val out = ArrayList<LivePitchFrame>()
+            for (i in packets.indices) {
+                rs.vocalFocus = i < 25 || i >= 50
+                rs.pushPcm16(packets[i], packets[i].size, (i + 1) * 0.020)
+                out.clear()
+                proc.drain(out)
+                for (f in out) {
+                    val sec = (f.timeSec * 2.0).toInt()
+                    if (sec in 0..2 && f.timeSec - sec * 0.5 > 0.1 && !f.midi.isNaN() && abs(f.midi - 69f) < 0.5f) {
+                        hits[sec]++
+                    }
+                }
+            }
+            assertTrue("Hot-toggle failed: ${hits.contentToString()}", hits[0] >= 12 && hits[1] <= 3 && hits[2] >= 12)
+        }
     }
 }

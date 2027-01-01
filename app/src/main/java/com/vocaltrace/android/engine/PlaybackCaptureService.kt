@@ -39,7 +39,7 @@ internal object PlaybackCaptureBridge {
     @Volatile private var processor = LivePitchProcessor()
     @Volatile private var resampler: LoopbackResampler? = null
 
-    @Volatile var vocalFocus: Boolean = false
+    @Volatile var vocalFocus: Boolean = true
         set(value) {
             field = value
             resampler?.vocalFocus = value
@@ -127,7 +127,7 @@ class PlaybackCaptureService : Service() {
         } else {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
-        val focus = intent?.getBooleanExtra(EXTRA_VOCAL_FOCUS, false) ?: false
+        val focus = intent?.getBooleanExtra(EXTRA_VOCAL_FOCUS, true) ?: true
 
         if (resultData == null) {
             stopCapture(notifyCallback = true, message = "未获取到系统内录授权令牌。")

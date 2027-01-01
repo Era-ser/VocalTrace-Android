@@ -275,6 +275,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
     var showKeyMenu by remember { mutableStateOf(false) }
     var showDisplayMenu by remember { mutableStateOf(false) }
     var showScaleDialog by remember { mutableStateOf(false) }
+    var showMicDelayDialog by remember { mutableStateOf(false) }
     var showZoomMenu by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showSearchRefDialog by remember { mutableStateOf(false) }
@@ -385,6 +386,13 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
             onApply = { guide, root, syncJianpu -> vm.updateScaleGuide(guide, root, syncJianpu) },
             onFollowSong = { vm.applySongKeyToScale(); showScaleDialog = false },
             onDismiss = { showScaleDialog = false }
+        )
+    }
+    if (showMicDelayDialog) {
+        MicDelayDialog(
+            currentMs = vm.micDelayMs,
+            onSelect = { vm.updateMicDelayMs(it); showMicDelayDialog = false },
+            onDismiss = { showMicDelayDialog = false }
         )
     }
 
@@ -516,8 +524,16 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                                 }
                                 HorizontalDivider()
                                 DropdownMenuItem(
-                                    text = { Text((if (vm.loopbackVocalFocus) "✓ " else "") + "内录中置人声优先（抑制左右伴奏）") },
+                                    text = { Text((if (vm.loopbackVocalFocus) "✓ " else "") + "内录快速人声分离") },
                                     onClick = { showLiveMenu = false; vm.toggleLoopbackVocalFocus() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text((if (vm.dualOctaveEquivalent) "✓ " else "") + "双路八度等效（忽略 ±12 半音）") },
+                                    onClick = { showLiveMenu = false; vm.toggleDualOctaveEquivalent() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("跟唱延迟补偿：${vm.micDelayMs} ms…") },
+                                    onClick = { showLiveMenu = false; showMicDelayDialog = true }
                                 )
                             }
                         }
@@ -670,6 +686,7 @@ fun VocalTraceScreen(vm: VocalTraceViewModel) {
                             micActive = vm.micActive,
                             liveMode = vm.liveMode,
                             liveDualMode = vm.liveSource == LiveInputSource.Dual,
+                            liveDualOctaveEquiv = vm.dualOctaveEquivalent,
                             livePaused = vm.livePaused,
                             liveTrack = vm.liveTrack,
                             liveRefTrack = vm.liveRefTrack,
@@ -1765,12 +1782,12 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
                 if (uVoiced && rVoiced) {
                     val uEval = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
                     micNote = if (vm.showJianpu) PitchMap.jianpu(uEval.nearestMidi, vm.keyRoot) else PitchMap.name(uEval.nearestMidi)
-                    val diff = (u - r) * 100.0
+                    val diff = PitchSession.pitchDeltaCents(u, r, vm.dualOctaveEquivalent)
                     val dInt = diff.roundToInt()
                     val ok = abs(diff) <= PitchSession.IN_TUNE_CENTS
                     micCol = if (ok) VtColors.Mint else VtColors.Coral
                     badgeCol = micCol
-                    badgeTxt = if (abs(dInt) <= 10) "准确" else if (dInt > 0) "+${dInt}¢" else "${dInt}¢"
+                    badgeTxt = formatDualDelta(dInt, compact = false)
                 } else if (uVoiced) {
                     val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
                     val ac = abs(ev.cents)
@@ -1870,6 +1887,7 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
                         scaleGuide = vm.scaleGuide,
                         scaleRoot = vm.scaleRoot,
                         liveDualMode = true,
+                        liveDualOctaveEquiv = vm.dualOctaveEquivalent,
                         liveRefMidiProvider = { vm.liveRefMidi },
                         modifier = Modifier.weight(1f).height(14.dp)
                     )
@@ -1877,7 +1895,11 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = if (vm.livePaused) "❚❚ 已冻结回看" else "建议戴耳机防串音 · 内录=金色宽带/菱形 ◇ · 麦克风=青/红细线/圆点 ●",
+                    text = when {
+                        vm.livePaused -> "❚❚ 已冻结回看"
+                        vm.dualOctaveEquivalent -> "八度等效已开启 · 建议戴耳机防串音 · 金带=内录 · 细线=麦克风"
+                        else -> "建议戴耳机防串音 · 内录=金色宽带/菱形 ◇ · 麦克风=青/红细线/圆点 ●"
+                    },
                     color = if (vm.livePaused) VtColors.Gold else VtColors.Muted,
                     fontSize = 9.5.sp,
                     maxLines = 1,
@@ -1929,7 +1951,11 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
                     )
                     Column {
                         Text(
-                            text = if (info.second.isNotEmpty()) info.second else "纯 YIN 极低延迟",
+                            text = when {
+                                info.second.isNotEmpty() -> info.second
+                                vm.liveSource == LiveInputSource.SystemLoopback && vm.loopbackVocalFocus -> "快速人声分离 + YIN"
+                                else -> "纯 YIN 极低延迟"
+                            },
                             color = VtColors.Muted,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
@@ -1938,7 +1964,7 @@ private fun LiveTunerStrip(vm: VocalTraceViewModel, onScaleClick: () -> Unit) {
                             text = when {
                                 vm.livePaused -> "❚❚ 已冻结回看"
                                 vm.liveSource == LiveInputSource.SystemLoopback ->
-                                    if (vm.loopbackVocalFocus) "● 手机内录监测中 · 中置人声" else "● 手机内录监测中"
+                                    if (vm.loopbackVocalFocus) "● 手机内录监测中 · 快速人声分离" else "● 手机内录监测中 · 原始混音"
                                 else -> "● 麦克风实时监测中"
                             },
                             color = if (vm.livePaused) VtColors.Gold else VtColors.Mint,
@@ -2005,10 +2031,10 @@ private fun InlineLiveTunerBadge(vm: VocalTraceViewModel) {
                 if (!u.isNaN() && !r.isNaN()) {
                     val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
                     uTxt = if (vm.showJianpu) PitchMap.jianpu(ev.nearestMidi, vm.keyRoot) else PitchMap.name(ev.nearestMidi)
-                    val d = (u - r) * 100.0
+                    val d = PitchSession.pitchDeltaCents(u, r, vm.dualOctaveEquivalent)
                     val dInt = d.roundToInt()
                     uCol = if (abs(d) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
-                    diffTxt = if (abs(dInt) <= 10) "✓" else if (dInt > 0) "+${dInt}¢" else "${dInt}¢"
+                    diffTxt = formatDualDelta(dInt, compact = true)
                 } else if (!u.isNaN()) {
                     val ev = vm.scaleGuide.evaluatePitch(u, vm.scaleRoot)
                     val ac = abs(ev.cents)
@@ -2035,6 +2061,7 @@ private fun InlineLiveTunerBadge(vm: VocalTraceViewModel) {
                 scaleGuide = vm.scaleGuide,
                 scaleRoot = vm.scaleRoot,
                 liveDualMode = true,
+                liveDualOctaveEquiv = vm.dualOctaveEquivalent,
                 liveRefMidiProvider = { vm.liveRefMidi },
                 modifier = Modifier.width(64.dp).height(10.dp)
             )
@@ -2223,4 +2250,61 @@ private fun VtPillButton(
     ) {
         Text(text, fontSize = if (compact) 10.5.sp else 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
+}
+
+private fun formatDualDelta(centsInt: Int, compact: Boolean = false): String {
+    val absC = abs(centsInt)
+    return when {
+        absC <= 10 -> if (compact) "✓" else "准确"
+        absC >= 995 -> {
+            val st = (centsInt / 100.0).roundToInt()
+            if (st > 0) "+${st}st" else "${st}st"
+        }
+        absC >= 100 -> {
+            val stTenths = (centsInt / 10.0).roundToInt()
+            val sign = if (stTenths > 0) "+" else ""
+            String.format("%s%.1fst", sign, stTenths / 10.0)
+        }
+        centsInt > 0 -> "+${centsInt}¢"
+        else -> "${centsInt}¢"
+    }
+}
+
+@Composable
+private fun MicDelayDialog(
+    currentMs: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val options = remember { listOf(0, 25, 50, 75, 100, 125, 150, 175, 200, 250, 300) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VtColors.Surface,
+        title = { Text("跟唱延迟补偿", color = VtColors.Ink, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "将麦克风跟唱与双路测音轨迹提前指定毫秒数，适用于有线/蓝牙耳机或系统音频延迟。",
+                    color = VtColors.Muted,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                options.chunked(4).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { ms ->
+                            VtPillButton(
+                                text = if (ms == 0) "0 ms" else "${ms}ms",
+                                selected = ms == currentMs,
+                                compact = true,
+                                onClick = { onSelect(ms) }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭", color = VtColors.Mint) }
+        }
+    )
 }

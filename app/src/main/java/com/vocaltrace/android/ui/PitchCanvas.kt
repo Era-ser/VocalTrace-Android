@@ -91,6 +91,7 @@ fun PitchChartCanvas(
     micActive: Boolean,
     liveMode: Boolean = false,
     liveDualMode: Boolean = false,
+    liveDualOctaveEquiv: Boolean = false,
     livePaused: Boolean = false,
     liveTrack: LivePitchTrack? = null,
     liveRefTrack: LivePitchTrack? = null,
@@ -288,6 +289,13 @@ fun PitchChartCanvas(
     val dualLegendMicPaint = remember(density) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = VtColors.Mint.toArgb()
+            textSize = with(density) { 10.dp.toPx() }
+            typeface = Typeface.DEFAULT_BOLD
+        }
+    }
+    val dualLegendOctPaint = remember(density) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = VtColors.Sky.toArgb()
             textSize = with(density) { 10.dp.toPx() }
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -507,7 +515,7 @@ fun PitchChartCanvas(
         val liveAccColor = if (liveMode && liveDualMode) {
             if (liveUserMidi.isNaN()) VtColors.Mint
             else if (!liveRefMidi.isNaN()) {
-                if (abs((liveUserMidi - liveRefMidi) * 100.0) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
+                if (abs(PitchSession.pitchDeltaCents(liveUserMidi, liveRefMidi, liveDualOctaveEquiv)) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
             } else if (liveEval != null) {
                 val ac = abs(liveEval.cents)
                 when {
@@ -749,10 +757,10 @@ fun PitchChartCanvas(
                                 continue
                             }
                             val t = origin + i * LivePitchTrack.STEP
-                            val rp = liveRefTrack?.at(t) ?: Float.NaN
+                            val rp = liveRefTrack?.atNearest(t, 0.030) ?: Float.NaN
                             val col = when {
                                 rp.isNaN() -> 2
-                                abs(p - rp) * 100.0 <= PitchSession.IN_TUNE_CENTS -> 0
+                                abs(PitchSession.pitchDeltaCents(p, rp, liveDualOctaveEquiv)) <= PitchSession.IN_TUNE_CENTS -> 0
                                 else -> 1
                             }
                             val px = xAt(t)
@@ -831,7 +839,7 @@ fun PitchChartCanvas(
                 val pillX = plotLeft + 6.dp.toPx()
                 val pillY = plotTop + 5.dp.toPx()
                 val pillH = 20.dp.toPx()
-                val pillW = (if (compactMode) 152.dp else 166.dp).toPx()
+                val pillW = (if (compactMode) 152.dp else 166.dp).toPx() + (if (liveDualOctaveEquiv) 46.dp.toPx() else 0f)
                 drawRoundRect(
                     color = Color(0xC20D1620),
                     topLeft = Offset(pillX, pillY),
@@ -857,6 +865,10 @@ fun PitchChartCanvas(
                 drawCircle(VtColors.Mint, radius = 3.5.dp.toPx(), center = Offset(mx1 + 7.5.dp.toPx(), cy))
                 drawCircle(Color(0xE0F0F6F8), radius = 3.5.dp.toPx(), center = Offset(mx1 + 7.5.dp.toPx(), cy), style = Stroke(width = 1.dp.toPx()))
                 drawContext.canvas.nativeCanvas.drawText("麦克风(细线)", mx1 + 19.dp.toPx(), cy + 3.5.dp.toPx(), dualLegendMicPaint)
+                if (liveDualOctaveEquiv) {
+                    val ox = pillX + (if (compactMode) 152.dp else 166.dp).toPx() - 2.dp.toPx()
+                    drawContext.canvas.nativeCanvas.drawText("八度等效", ox, cy + 3.5.dp.toPx(), dualLegendOctPaint)
+                }
             }
 
             val cursorX = xAt(seconds).coerceIn(plotLeft, plotRight)
@@ -1753,6 +1765,7 @@ fun LiveCentGaugeBar(
     scaleRoot: Int,
     modifier: Modifier = Modifier,
     liveDualMode: Boolean = false,
+    liveDualOctaveEquiv: Boolean = false,
     liveRefMidiProvider: () -> Float = { Float.NaN }
 ) {
     val density = LocalDensity.current
@@ -1808,7 +1821,7 @@ fun LiveCentGaugeBar(
 
         if (bothVoiced) {
             drawGaugeDiamond(midX)
-            val diffCents = (midi - refMidi) * 100.0
+            val diffCents = PitchSession.pitchDeltaCents(midi, refMidi, liveDualOctaveEquiv)
             val dotCol = if (abs(diffCents) <= PitchSession.IN_TUNE_CENTS) VtColors.Mint else VtColors.Coral
             val frac = (diffCents.coerceIn(-50.0, 50.0) / 50.0).toFloat()
             val dotX = midX + frac * (w * 0.5f - h * 0.45f)

@@ -124,7 +124,11 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
         private set
     var liveSource by mutableStateOf(LiveInputSource.Microphone)
         private set
-    var loopbackVocalFocus by mutableStateOf(false)
+    var loopbackVocalFocus by mutableStateOf(true)
+        private set
+    var dualOctaveEquivalent by mutableStateOf(false)
+        private set
+    var micDelayMs by mutableIntStateOf(0)
         private set
     val loopbackSupported: Boolean get() = PlaybackCaptureService.isSupported()
     var livePaused by mutableStateOf(false)
@@ -207,6 +211,8 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
                     exitLivePitchMode(stopMic = true, customMessage = msg ?: "手机内录测音已停止。")
                 } else if (liveMode && liveSource == LiveInputSource.Dual) {
                     if (mic.active) {
+                        PlaybackCaptureService.stop(getApplication())
+                        liveRefTrack.reset()
                         liveSource = LiveInputSource.Microphone
                         liveRefMidi = Float.NaN
                         liveDualScore = -1
@@ -237,6 +243,8 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
                 val micUp = mic.active
                 if (!capActive && (nowSec - loopbackStartWallSec) > 1.2) {
                     if (micUp) {
+                        PlaybackCaptureService.stop(getApplication())
+                        liveRefTrack.reset()
                         liveSource = LiveInputSource.Microphone
                         liveRefMidi = Float.NaN
                         liveDualScore = -1
@@ -246,20 +254,26 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
                         traceVersion++
                         frameTick++
                     } else {
-                        exitLivePitchMode(stopMic = false, customMessage = "双路实时测音已停止，请检查权限与设备。")
+                        exitLivePitchMode(stopMic = true, customMessage = "双路实时测音已停止，请检查权限与设备。")
                         return
                     }
                 } else if (!micUp) {
                     if (capActive) {
+                        mic.stop()
+                        liveTrack.copyFrom(liveRefTrack)
+                        liveRefTrack.reset()
                         liveSource = LiveInputSource.SystemLoopback
-                        liveUserMidi = liveRefMidi
+                        liveUserMidi = liveTrack.lastMidi
+                        lastRecordedMicMidi = liveTrack.lastMidi
                         liveRefMidi = Float.NaN
                         liveDualScore = -1
+                        dualScoreSum = 0.0
+                        dualScoredFrames = 0
                         statusText = "麦克风已停止，已切换为仅手机内录测音。"
                         traceVersion++
                         frameTick++
                     } else {
-                        exitLivePitchMode(stopMic = false, customMessage = "双路实时测音已停止。")
+                        exitLivePitchMode(stopMic = true, customMessage = "双路实时测音已停止。")
                         return
                     }
                 }
@@ -295,13 +309,13 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
                         var gotMic = false
                         for (i in pendingMicFrames.indices) {
                             val f = pendingMicFrames[i]
-                            val tFrame = kotlin.math.max(0.0, cur - kotlin.math.max(0.0, nowSec - f.timeSec))
+                            val tFrame = alignDualMicTime(cur, nowSec, f.timeSec, micDelayMs)
+                            if (tFrame < 0.0) continue
                             liveTrack.record(tFrame, f.midi)
                             if (!f.midi.isNaN()) {
-                                var rp = liveRefTrack.at(tFrame)
-                                if (rp.isNaN() && kotlin.math.abs(cur - tFrame) < 0.08) rp = liveRefTrack.lastMidi
+                                val rp = liveRefTrack.atNearest(tFrame, 0.030)
                                 if (!rp.isNaN()) {
-                                    val acc = PitchSession.frameAccuracy(f.midi, rp)
+                                    val acc = PitchSession.frameAccuracy(f.midi, rp, dualOctaveEquivalent)
                                     if (!acc.isNaN()) {
                                         dualScoreSum += acc
                                         dualScoredFrames++
@@ -406,9 +420,10 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
                 val s = song
                 val sess = session
                 if (s != null && sess != null) {
-                    val raw = s.map.at(pos)
+                    val alignedPos = (pos - micDelayMs / 1000.0).coerceAtLeast(0.0)
+                    val raw = s.map.at(alignedPos)
                     val ref = if (raw.isNaN()) Float.NaN else raw + transpose
-                    sess.record(pos, u, ref)
+                    sess.record(alignedPos, u, ref)
                     if (!u.isNaN()) traceVersion++
                 }
             }
@@ -1718,11 +1733,67 @@ class VocalTraceViewModel(application: Application) : AndroidViewModel(applicati
         loopbackVocalFocus = !loopbackVocalFocus
         PlaybackCaptureBridge.vocalFocus = loopbackVocalFocus
         statusText = if (loopbackVocalFocus) {
-            "已开启内录中置人声优先：将抑制左右声道立体声伴奏。"
+            "已开启内录快速人声分离：测音时会根据频谱和谐波特征减弱伴奏干扰。"
         } else {
-            "已关闭内录中置人声优先：适合纯乐器或单声道音频。"
+            "已关闭内录快速人声分离：内录将直接测量原始混音的音高。"
         }
         frameTick++
+    }
+
+    fun toggleDualOctaveEquivalent() {
+        dualOctaveEquivalent = !dualOctaveEquivalent
+        if (liveMode && liveSource == LiveInputSource.Dual) {
+            recalculateDualScore()
+            traceVersion++
+        }
+        statusText = if (dualOctaveEquivalent) {
+            "已开启双路八度等效：相差整数八度时仍按音准计分与着色。"
+        } else {
+            "已关闭双路八度等效：双路跟唱按绝对音高严格计分与着色。"
+        }
+        frameTick++
+    }
+
+    fun updateMicDelayMs(ms: Int) {
+        val clamped = ms.coerceIn(0, 300)
+        micDelayMs = clamped
+        session?.breakPhrase()
+        if (liveMode && liveSource == LiveInputSource.Dual) {
+            liveTrack.breakPhrase()
+        }
+        statusText = "跟唱与双路测音轨迹将额外提前 $clamped ms，适用于耳机或蓝牙延迟。"
+        frameTick++
+    }
+
+    internal fun recalculateDualScore() {
+        dualScoreSum = 0.0
+        dualScoredFrames = 0
+        if (liveTrack.count > 0 && liveRefTrack.count > 0) {
+            var t = liveTrack.originSeconds
+            val end = liveTrack.duration + 1e-9
+            while (t <= end) {
+                val u = liveTrack.at(t)
+                if (!u.isNaN()) {
+                    val rp = liveRefTrack.atNearest(t, 0.030)
+                    if (!rp.isNaN()) {
+                        val acc = PitchSession.frameAccuracy(u, rp, dualOctaveEquivalent)
+                        if (!acc.isNaN()) {
+                            dualScoreSum += acc
+                            dualScoredFrames++
+                        }
+                    }
+                }
+                t += 0.020
+            }
+        }
+        liveDualScore = if (dualScoredFrames >= 8) {
+            ((100.0 * dualScoreSum / dualScoredFrames) + 0.5).toInt()
+        } else -1
+    }
+
+    companion object {
+        fun alignDualMicTime(cur: Double, nowSec: Double, frameTimeSec: Double, delayMs: Int): Double =
+            cur - kotlin.math.max(0.0, nowSec - (frameTimeSec - delayMs / 1000.0))
     }
 
     fun exitLivePitchMode(stopMic: Boolean = true, customMessage: String? = null) {
