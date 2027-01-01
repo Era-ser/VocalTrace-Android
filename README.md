@@ -43,6 +43,15 @@
 
 环境要求：JDK 17、Android SDK 34（Gradle 8.7 / AGP 8.5.2 / Kotlin 1.9.25）。仓库已跟踪 `app/src/main/assets/models/swift-f0.onnx`（132 KB），**Lite 版克隆后即可直接构建**；Full 版需先按 [app/src/full/assets/models/README.md](app/src/full/assets/models/README.md) 放置大体积 ONNX 模型。
 
+```powershell
+# Windows 一键编译（默认 Lite Release，自动探测 JDK 17 与 Android SDK）
+.\build.cmd
+# 可选参数：lite（默认）| debug | full | test
+.\build.cmd test
+.\build.cmd debug
+.\build.cmd full
+```
+
 ```bash
 # 运行单元测试（Lite 与 Full 两个风味）
 ./gradlew testLiteDebugUnitTest testFullDebugUnitTest
